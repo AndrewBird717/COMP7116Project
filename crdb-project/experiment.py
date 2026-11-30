@@ -175,15 +175,15 @@ def database_command(docker, args, pod="workload"):
     return [*prefix, *args]
 
 
-def sql(docker, query, host=None):
+def sql(docker, query, host=None, *, timeout=20):
     return run_command(database_command(docker, [
         CRDB, "sql", "--insecure", f"--host={host or ('localhost' if docker else SERVICE)}:26257",
         "--format=csv", "-e", query,
-    ]))
+    ]), timeout=timeout)
 
 
 def csv_rows(text):
-    return list(csv.DictReader(text.splitlines()))
+    return list(csv.DictReader(text.splitlines(keepends=True)))
 
 
 def write_json(path, data):
@@ -267,10 +267,38 @@ def ranges_match(text, live, rf):
 RANGES = "SELECT range_id, voting_replicas, replicas, lease_holder FROM [SHOW RANGES FROM DATABASE tpcc WITH DETAILS]"
 
 
+def replication_policy_matches(docker, target, path):
+    zone = sql(docker, "SHOW ZONE CONFIGURATION FOR DATABASE tpcc")
+    path.write_text(zone)
+    rows = csv_rows(zone)
+    if len(rows) != 1:
+        return False
+    settings = dict(re.findall(r"(?m)^\s*(num_replicas|num_voters)\s*=\s*(\d+)\b",
+                               rows[0]["raw_config_sql"]))
+    replicas = int(settings.get("num_replicas", 0))
+    voters = int(settings.get("num_voters", 0)) or replicas
+    return replicas == voters == target
+
+
 def ready_ranges(config, docker, live, path, *, update):
     target = config["rf"]
-    if update:
-        sql(docker, f"ALTER DATABASE tpcc CONFIGURE ZONE USING num_replicas={target}, num_voters={target}")
+    policy_path = path.with_name("replication-policy.csv")
+    if update and not replication_policy_matches(docker, target, policy_path):
+        try:
+            sql(docker, f"ALTER DATABASE tpcc CONFIGURE ZONE USING num_replicas={target}, num_voters={target}",
+                timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                applied = replication_policy_matches(docker, target, policy_path)
+            except (RuntimeError, subprocess.TimeoutExpired) as check_error:
+                raise RuntimeError(f"RF={target} update timed out and the policy could not be verified: "
+                                   f"{check_error}") from exc
+            if not applied:
+                raise RuntimeError(f"RF={target} update timed out and the current policy still differs. "
+                                   f"See {policy_path}") from exc
+        else:
+            if not replication_policy_matches(docker, target, policy_path):
+                raise RuntimeError(f"RF={target} policy could not be confirmed. See {policy_path}")
     deadline = time.monotonic() + 300
     consecutive = 0
     while True:
