@@ -16,6 +16,7 @@ import threading
 import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from itertools import combinations
@@ -47,6 +48,7 @@ FAULT_DEFAULTS = {
     "kind": "none", "at_seconds": 60, "duration_seconds": 60, "latency_ms": 25,
     "loss_percent": 1, "targets": [], "groups": [],
 }
+LAUNCH_DEFAULTS = {"warehouses": 1, "workers": 5, "warmup_seconds": 10, "duration_seconds": 30}
 
 
 def validate(config, docker):
@@ -126,24 +128,30 @@ def gateways(config, docker):
     return {str(i): f"cockroachdb-{i}.cockroachdb" for i in ordinals} or {"service": SERVICE}
 
 
-def read_configs(args):
-    with args.config.open("rb") as file:
-        loaded = tomllib.load(file)
+def read_configs(args, source=None):
+    loaded = tomllib.loads(args.config.read_text() if source is None else source)
+    sweep = loaded.pop("sweep", {})
+    if not isinstance(sweep, dict) or sweep.keys() - {"field", "values"}:
+        raise ValueError("sweep must be a table containing field and values")
+    if sweep and (type(sweep.get("field")) is not str or not sweep["field"] or "values" not in sweep):
+        raise ValueError("sweep requires a field name and values")
     fault = loaded.pop("fault", {})
     if not isinstance(fault, dict):
         raise ValueError("fault must be a TOML table")
     unknown = sorted((loaded.keys() - DEFAULTS.keys()) | {f"fault.{key}" for key in fault.keys() - FAULT_DEFAULTS.keys()})
     if unknown:
         raise ValueError(f"Unknown settings: {', '.join(unknown)}")
-    config = {**DEFAULTS, **loaded, "fault": {**FAULT_DEFAULTS, **fault}}
+    defaults = DEFAULTS | LAUNCH_DEFAULTS if args.command == "launch" else DEFAULTS
+    config = {**defaults, **loaded, "fault": {**FAULT_DEFAULTS, **fault}}
     if bool(getattr(args, "sweep", None)) != bool(getattr(args, "values", None)):
         raise ValueError("use --sweep and --values together")
-    if getattr(args, "sweep", None):
-        prefix, _, field = args.sweep.rpartition(".")
+    sweep_field = getattr(args, "sweep", None) or sweep.get("field")
+    if sweep_field and args.command != "init":
+        prefix, _, field = sweep_field.rpartition(".")
         target = config["fault"] if prefix == "fault" else config
         if prefix not in {"", "fault"} or field not in target or field in {"fault", "name", "repetitions", "seed"}:
-            raise ValueError(f"Cannot sweep {args.sweep}")
-        values = json.loads(args.values)
+            raise ValueError(f"Cannot sweep {sweep_field}")
+        values = json.loads(args.values) if getattr(args, "values", None) else sweep["values"]
         if not isinstance(values, list) or not values:
             raise ValueError("--values must be a nonempty JSON array")
         configs = []
@@ -154,7 +162,7 @@ def read_configs(args):
         configs = [config]
     for case in configs:
         validate(case, args.docker)
-    if getattr(args, "grow", False):
+    if args.command == "launch" or getattr(args, "grow", False):
         sizes = [case["nodes"] for case in configs]
         if sizes != sorted(sizes):
             raise ValueError("--grow requires node counts in ascending order")
@@ -196,14 +204,14 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-def dataset_count(docker):
-    databases = csv_rows(sql(docker, "SELECT database_name FROM [SHOW DATABASES] WHERE database_name = 'tpcc'"))
+def dataset_count(docker, database="tpcc"):
+    databases = csv_rows(sql(docker, f"SELECT database_name FROM [SHOW DATABASES] WHERE database_name = '{database}'"))
     if not databases:
         return None
-    checks = ", ".join(f'EXISTS (SELECT 1 FROM tpcc.public."{table}") AS "{table}"' for table in TABLES)
-    row = csv_rows(sql(docker, f"SELECT {checks}, (SELECT count(*) FROM tpcc.public.warehouse) AS warehouses"))[0]
+    checks = ", ".join(f'EXISTS (SELECT 1 FROM {database}.public."{table}") AS "{table}"' for table in TABLES)
+    row = csv_rows(sql(docker, f"SELECT {checks}, (SELECT count(*) FROM {database}.public.warehouse) AS warehouses"))[0]
     if any(row[table] != "t" for table in TABLES):
-        raise RuntimeError("Existing tpcc database has empty tables. Inspect it or use a fresh lab.")
+        raise RuntimeError(f"Existing {database} database has empty tables. Inspect it or use a fresh dataset.")
     return int(row["warehouses"])
 
 
@@ -264,11 +272,11 @@ def ranges_match(text, live, rf):
     )
 
 
-RANGES = "SELECT range_id, voting_replicas, replicas, lease_holder FROM [SHOW RANGES FROM DATABASE tpcc WITH DETAILS]"
+RANGES = "SELECT range_id, voting_replicas, replicas, lease_holder FROM [SHOW RANGES FROM DATABASE {} WITH DETAILS]"
 
 
-def replication_policy_matches(docker, target, path):
-    zone = sql(docker, "SHOW ZONE CONFIGURATION FOR DATABASE tpcc")
+def replication_policy_matches(docker, target, path, database="tpcc"):
+    zone = sql(docker, f"SHOW ZONE CONFIGURATION FOR DATABASE {database}")
     path.write_text(zone)
     rows = csv_rows(zone)
     if len(rows) != 1:
@@ -280,16 +288,16 @@ def replication_policy_matches(docker, target, path):
     return replicas == voters == target
 
 
-def ready_ranges(config, docker, live, path, *, update):
+def ready_ranges(config, docker, live, path, *, update, database="tpcc"):
     target = config["rf"]
     policy_path = path.with_name("replication-policy.csv")
-    if update and not replication_policy_matches(docker, target, policy_path):
+    if update and not replication_policy_matches(docker, target, policy_path, database):
         try:
-            sql(docker, f"ALTER DATABASE tpcc CONFIGURE ZONE USING num_replicas={target}, num_voters={target}",
+            sql(docker, f"ALTER DATABASE {database} CONFIGURE ZONE USING num_replicas={target}, num_voters={target}",
                 timeout=120)
         except subprocess.TimeoutExpired as exc:
             try:
-                applied = replication_policy_matches(docker, target, policy_path)
+                applied = replication_policy_matches(docker, target, policy_path, database)
             except (RuntimeError, subprocess.TimeoutExpired) as check_error:
                 raise RuntimeError(f"RF={target} update timed out and the policy could not be verified: "
                                    f"{check_error}") from exc
@@ -297,13 +305,13 @@ def ready_ranges(config, docker, live, path, *, update):
                 raise RuntimeError(f"RF={target} update timed out and the current policy still differs. "
                                    f"See {policy_path}") from exc
         else:
-            if not replication_policy_matches(docker, target, policy_path):
+            if not replication_policy_matches(docker, target, policy_path, database):
                 raise RuntimeError(f"RF={target} policy could not be confirmed. See {policy_path}")
     deadline = time.monotonic() + 300
     consecutive = 0
     while True:
         try:
-            snapshot = sql(docker, RANGES)
+            snapshot = sql(docker, RANGES.format(database))
             path.write_text(snapshot)
             consecutive = consecutive + 1 if ranges_match(snapshot, live, target) else 0
             if consecutive == 2:
@@ -422,7 +430,7 @@ def snapshot(docker, path, stage):
             (path / f"{stage}-{name}.error").write_text(str(exc))
 
 
-def workload(config, docker, path, clients, seed, manifests, starts, events, stage):
+def workload(config, docker, path, clients, seed, manifests, starts, events, stage, database="tpcc"):
     measuring = stage == "workload"
     duration = config["duration_seconds" if measuring else "warmup_seconds"]
     if not duration:
@@ -460,6 +468,8 @@ def workload(config, docker, path, clients, seed, manifests, starts, events, sta
                 f"--seed={(seed + i) % (2**64)}", f"--isolation-level={config['isolation']}",
                 "--display-format=simple", "--display-every=1s", "--prometheus-port=0", "--tolerate-errors",
             ]
+            if database != "tpcc":
+                args.append(f"--db={database}")
             if measuring:
                 args.append(f"--histograms=/tmp/{path.name}-{gateway}.json")
             if config["statement_timeout_seconds"]:
@@ -576,7 +586,7 @@ def ensure_no_chaos():
             raise RuntimeError(f"Remove existing {kind} objects from {LAB} before measuring: {names}")
 
 
-def run_case(config, docker, root, repetition, grow):
+def run_case(config, docker, root, repetition, grow, database="tpcc"):
     token = uuid4().hex[:12]
     path = root / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{config['name']}-{token}")
     seed = config["seed"] + repetition - 1
@@ -585,7 +595,7 @@ def run_case(config, docker, root, repetition, grow):
     path.mkdir(parents=True, exist_ok=False)
     state = {
         "config": config, "seed": seed, "repetition": repetition,
-        "backend": "docker" if docker else "kubernetes", "gateways": clients,
+        "backend": "docker" if docker else "kubernetes", "gateways": clients, "database": database,
         "runner_host": platform.node(), "runner_platform": platform.platform(),
         "status": "running", "started_at": timestamp(),
     }
@@ -597,7 +607,7 @@ def run_case(config, docker, root, repetition, grow):
         if not docker:
             ensure_no_chaos()
         live = check_cluster(config, docker, grow)
-        count = dataset_count(docker)
+        count = dataset_count(docker, database)
         if count != config["warehouses"]:
             raise RuntimeError(f"Expected {config['warehouses']} warehouses, found {count}. Use experiment.py init.")
         for gateway, host in clients.items():
@@ -610,19 +620,19 @@ def run_case(config, docker, root, repetition, grow):
         state["server_version"] = csv_rows(sql(docker, "SELECT version() AS version"))[0]["version"]
         state["git_commit"] = run_command(["git", "-C", HERE, "rev-parse", "HEAD"]).strip()
         state["git_dirty"] = bool(run_command(["git", "-C", HERE, "status", "--porcelain"]).strip())
-        ready_ranges(config, docker, live, path / "ranges-before.csv", update=True)
+        ready_ranges(config, docker, live, path / "ranges-before.csv", update=True, database=database)
         if manifests:
             manifest = json.dumps({"apiVersion": "v1", "kind": "List", "items": manifests})
             (path / "chaos.json").write_text(manifest + "\n")
             run_command([*KUBECTL, "create", "--dry-run=server", "-f", "-"], data=manifest)
         snapshot(docker, path, "before")
-        workload(config, docker, path, clients, seed, [], {}, events, "warmup")
+        workload(config, docker, path, clients, seed, [], {}, events, "warmup", database)
         if config["warmup_seconds"]:
-            ready_ranges(config, docker, live, path / "ranges-at-measurement.csv", update=False)
-        workload(config, docker, path, clients, seed, manifests, starts, events, "workload")
+            ready_ranges(config, docker, live, path / "ranges-at-measurement.csv", update=False, database=database)
+        workload(config, docker, path, clients, seed, manifests, starts, events, "workload", database)
         if manifests:
             recovered_nodes = live_node_ids(config, docker)
-            ready_ranges(config, docker, recovered_nodes, path / "ranges-after.csv", update=False)
+            ready_ranges(config, docker, recovered_nodes, path / "ranges-after.csv", update=False, database=database)
     except (Exception, KeyboardInterrupt) as exc:
         error = exc
     finally:
@@ -671,6 +681,17 @@ def cli():
     return parser.parse_args()
 
 
+@contextmanager
+def lab_lock():
+    (HERE / "results").mkdir(exist_ok=True)
+    with (HERE / "results" / ".experiment.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Another experiment or dataset initialization is running from this checkout") from exc
+        yield
+
+
 def main():
     args = cli()
     if args.command == "report":
@@ -683,12 +704,7 @@ def main():
             "chaos": manifest_for(config, "preview"),
         } for config in configs], indent=2))
         return
-    (HERE / "results").mkdir(exist_ok=True)
-    with (HERE / "results" / ".experiment.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("Another experiment or dataset initialization is running from this checkout") from exc
+    with lab_lock():
         if args.command == "init":
             init_dataset(configs[0], args.docker)
         else:

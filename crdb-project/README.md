@@ -1,8 +1,41 @@
 # CockroachDB / TPC-C / Chaos Mesh lab
 
-Use `experiment.py` to configure a run, sweep one variable, repeat cases, and export comparable results. It requires Python 3.11+ and uses the dedicated Minikube context and namespace `crdb-lab`. The database uses insecure SQL for this local lab.
+The experiment launcher runs test cases on the dedicated Minikube lab `crdb-lab`. It requires Python 3.11+, Docker, Minikube and kubectl. The database uses insecure SQL for this local lab.
 
-## Run a baseline and worker sweep
+## Drop a case to run it
+
+From `crdb-project/`, run:
+
+```bash
+python3 experiment_launcher.py
+```
+
+The launcher opens a page in your local browser. Click **Run Quick check** for a short trial, click **Run Worker sweep** to compare worker counts, or drop one or more TOML case files onto the page. The launcher starts or resumes Minikube, prepares the requested dataset, runs the cases in order, and saves downloadable CSVs under `results/launcher/`. The first run takes longer while Kubernetes starts and loads the data. Keep the launcher terminal open while it runs.
+
+If the browser does not open, use the address printed in the terminal. On a VM without a browser, run the same cases directly:
+
+```bash
+python3 experiment_launcher.py --run cases/quick-check.toml
+python3 experiment_launcher.py --run cases/worker-sweep.toml
+```
+
+The launcher defaults to three nodes, RF=3, one warehouse, five workers, and one repetition. A fresh Minikube profile uses up to four CPUs and 4608 MB. Set `CPUS` or `MEMORY_MB` in the terminal if you need to override those resources. Cases that inject faults install Chaos Mesh when needed and require Helm 3 for that installation. Cases can grow the existing cluster. To run at a smaller size, use a separate fresh lab.
+
+To define a new case, copy a preset from `cases/` and edit the settings you want to vary. For example, this file runs three consecutive worker counts with the same two-warehouse dataset:
+
+```toml
+name = "workers-two-warehouses"
+warehouses = 2
+repetitions = 2
+
+[sweep]
+field = "workers"
+values = [1, 5, 10]
+```
+
+Managed datasets use names such as `tpcc_w2_s42` for two warehouses with seed 42. Existing manual `tpcc` data stays available. A new warehouse count or seed gets its own database and a Kubernetes loader Job. If the connection drops during a load, start the same case again to check the same Job. If the Job fails, inspect its saved log before retrying. To retry into a clean database while retaining a partial load for inspection, use a different seed and keep it consistent across comparable cases. Separate datasets consume disk, so reuse a warehouse count and seed across studies when appropriate.
+
+## Run a baseline and worker sweep manually
 
 Install Docker, Minikube and kubectl. The repository's `../install-dependencies.sh` targets Ubuntu and also installs Helm, which is needed for Chaos Mesh.
 

@@ -190,11 +190,12 @@ def report(root):
         config = run["config"].copy()
         config.pop("repetitions")
         config["backend"] = run["backend"]
+        config["database"] = run.get("database", "tpcc")
         key = json.dumps(config, sort_keys=True)
         run_id = str(path.parent.relative_to(root))
         controls = {
             "experiment": config["name"],
-            **{name: config[name] for name in ("backend", "nodes", "rf", "workers", "warehouses", "isolation")},
+            **{name: config[name] for name in ("backend", "database", "nodes", "rf", "workers", "warehouses", "isolation")},
             "fault": config["fault"]["kind"], "fault_settings": json.dumps(config["fault"], sort_keys=True),
             "settings": key,
         }

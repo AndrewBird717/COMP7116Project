@@ -1,0 +1,7 @@
+name = "worker-sweep"
+warmup_seconds = 15
+duration_seconds = 45
+
+[sweep]
+field = "workers"
+values = [1, 5, 10, 25]

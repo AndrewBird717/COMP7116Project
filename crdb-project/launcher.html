@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="launcher-token" content="__LAUNCHER_TOKEN__">
+  <title>CockroachDB Experiment Launcher</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #202725; background: #f5f6f3; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(68rem, calc(100% - 2rem)); margin: 3rem auto; }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: clamp(1.8rem, 4vw, 2.75rem); letter-spacing: -.045em; line-height: 1.15; }
+    h2 { font-size: 1.15rem; margin-bottom: .75rem; }
+    h3 { font-size: 1rem; }
+    p { color: #475752; }
+    .subtitle { margin: .6rem 0 2rem; }
+    .drop { display: grid; justify-items: center; gap: .55rem; padding: 1.8rem 1rem; border: 2px dashed #7b958b; border-radius: 1rem; background: #edf4ef; text-align: center; }
+    .drop.over { background: #d5eadc; border-color: #21694d; }
+    .drop p { font-size: .9rem; }
+    section { margin-top: 1.8rem; }
+    .cases { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .8rem; }
+    article, .output { border: 1px solid #d6ddd7; border-radius: .8rem; background: white; padding: 1rem; }
+    article { display: grid; grid-template-rows: auto 1fr auto; gap: .6rem; }
+    article p { font-size: .9rem; }
+    .actions, .output-header, .reports { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
+    .output-header { justify-content: space-between; }
+    .output-header h2 { margin: 0; }
+    button { cursor: pointer; padding: .45rem .8rem; font: inherit; font-weight: 600; border: 1px solid #3b6352; border-radius: .4rem; color: #1d5642; background: white; }
+    button.primary { color: white; background: #21694d; border-color: #21694d; }
+    button:disabled { cursor: default; opacity: .5; }
+    :focus-visible { outline: 3px solid #1677ab; outline-offset: 3px; }
+    a { color: #19553f; }
+    #error { margin-top: .65rem; color: #a12723; }
+    #details { margin-top: .55rem; overflow-wrap: anywhere; font-size: .9rem; }
+    #status { color: #475752; font-weight: 600; }
+    pre { min-height: 5rem; max-height: 25rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: .75rem 0 0; padding: .9rem; border-radius: .5rem; background: #1c2622; color: #eff5ef; font: .85rem/1.5 ui-monospace, monospace; }
+    .reports:empty { display: none; }
+    .reports { margin-top: .75rem; gap: .5rem 1rem; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>CockroachDB Experiment Launcher</h1>
+  <p class="subtitle">Run test cases on your local Minikube lab and download the results.</p>
+  <div class="drop" id="drop">
+    <h2>Drop TOML case files here</h2>
+    <p>Cases start automatically and run in order.</p>
+    <input id="files" type="file" accept=".toml" multiple hidden>
+    <button type="button" class="primary" id="choose">Choose files</button>
+  </div>
+  <p id="error" role="alert"></p>
+  <section aria-labelledby="cases-title">
+    <h2 id="cases-title">Ready-to-run cases</h2>
+    <div id="cases" class="cases"></div>
+  </section>
+  <section class="output" aria-labelledby="log-title">
+    <div class="output-header">
+      <h2 id="log-title">Run log</h2>
+      <div class="actions">
+        <span role="status" id="status">Idle</span>
+        <button type="button" id="cancel" hidden>Cancel batch</button>
+      </div>
+    </div>
+    <p id="details"></p>
+    <pre id="log" tabindex="0" aria-label="Experiment output">Choose a case to begin.</pre>
+    <div id="reports" class="reports"></div>
+  </section>
+</main>
+<script>
+  const token = document.querySelector('meta[name="launcher-token"]').content;
+  const ui = Object.fromEntries(
+    ['drop', 'files', 'choose', 'error', 'cases', 'status', 'cancel', 'details', 'log', 'reports']
+      .map(id => [id, document.getElementById(id)])
+  );
+  const labels = {idle: 'Idle', running: 'Running', complete: 'Complete', failed: 'Failed', cancelled: 'Cancelled'};
+  const reportNames = {'comparison.csv': 'Comparison CSV', 'runs.csv': 'Runs CSV', 'phase-comparison.csv': 'Phases CSV'};
+  let running = false;
+  let submitting = false;
+
+  function toggleButtons() {
+    ui.choose.disabled = running || submitting;
+    ui.cases.querySelectorAll('button').forEach(button => { button.disabled = running || submitting; });
+    ui.cancel.hidden = !running;
+  }
+
+  async function refresh() {
+    const response = await fetch('/api/status');
+    if (!response.ok) throw new Error('Could not read the run status.');
+    const run = await response.json();
+    running = run.status === 'running';
+    toggleButtons();
+    ui.status.textContent = labels[run.status];
+    ui.details.textContent = run.path ? `${run.files.join(', ')} · ${run.trials} planned trial(s) · ${run.path}` : '';
+    if (run.log && run.log !== ui.log.textContent) {
+      const atEnd = ui.log.scrollHeight - ui.log.scrollTop - ui.log.clientHeight < 30;
+      ui.log.textContent = run.log;
+      if (atEnd) ui.log.scrollTop = ui.log.scrollHeight;
+    }
+    if (ui.reports.dataset.names !== run.reports.join(',')) {
+      ui.reports.dataset.names = run.reports.join(',');
+      ui.reports.replaceChildren(...run.reports.map(name => {
+        const link = document.createElement('a');
+        link.href = '/report/' + name;
+        link.textContent = reportNames[name];
+        return link;
+      }));
+    }
+  }
+
+  async function request(path, body) {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: {'X-Launcher-Token': token, 'Content-Type': 'application/json'},
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      throw new Error(detail.error || 'The launcher could not complete the request.');
+    }
+  }
+
+  async function submit(action) {
+    if (running || submitting) return;
+    submitting = true;
+    ui.error.textContent = '';
+    toggleButtons();
+    try {
+      await action();
+      await refresh();
+    } catch (error) {
+      ui.error.textContent = error.message;
+    } finally {
+      submitting = false;
+      toggleButtons();
+    }
+  }
+
+  function upload(files) {
+    submit(async () => {
+      if (files.length > 12 || files.some(file => !file.name.toLowerCase().endsWith('.toml') || file.size > 65536)) {
+        throw new Error('Choose up to 12 TOML case files, each no larger than 64 KB.');
+      }
+      if (files.length) {
+        await request('/api/start', await Promise.all(files.map(async file =>
+          ({name: file.name, source: await file.text()}))));
+      }
+    });
+  }
+
+  ui.choose.onclick = () => ui.files.click();
+  ui.files.onchange = () => {
+    upload([...ui.files.files]);
+    ui.files.value = '';
+  };
+  for (const event of ['dragover', 'drop']) {
+    document.addEventListener(event, e => e.preventDefault());
+  }
+  ui.drop.ondragover = () => ui.drop.classList.add('over');
+  ui.drop.ondragleave = () => ui.drop.classList.remove('over');
+  ui.drop.ondrop = event => {
+    ui.drop.classList.remove('over');
+    upload([...event.dataTransfer.files]);
+  };
+  ui.cancel.onclick = async () => {
+    try { await request('/api/cancel'); }
+    catch (error) { ui.error.textContent = error.message; }
+  };
+
+  (async () => {
+    try {
+      const presets = await (await fetch('/api/presets')).json();
+      for (const [key, preset] of Object.entries(presets)) {
+        const card = document.createElement('article');
+        const heading = document.createElement('h3');
+        heading.textContent = preset.title;
+        const description = document.createElement('p');
+        description.textContent = preset.description;
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        const run = document.createElement('button');
+        run.textContent = 'Run case';
+        run.type = 'button';
+        run.setAttribute('aria-label', 'Run ' + preset.title);
+        run.onclick = () => submit(() => request('/api/preset/' + key));
+        const download = document.createElement('a');
+        download.textContent = 'Download case';
+        download.href = '/case/' + key;
+        actions.append(run, download);
+        card.append(heading, description, actions);
+        ui.cases.append(card);
+      }
+      await refresh();
+    } catch (error) {
+      ui.error.textContent = error.message;
+    }
+    setInterval(() => refresh().catch(() => { ui.status.textContent = 'Launcher disconnected'; }), 1200);
+  })();
+</script>
+</body>
+</html>

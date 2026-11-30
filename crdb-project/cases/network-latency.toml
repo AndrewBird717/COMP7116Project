@@ -1,0 +1,15 @@
+name = "network-latency"
+workers = 5
+warmup_seconds = 15
+duration_seconds = 105
+statement_timeout_seconds = 5
+
+[fault]
+kind = "latency"
+at_seconds = 25
+duration_seconds = 40
+targets = [0]
+
+[sweep]
+field = "fault.latency_ms"
+values = [0, 25, 50]
