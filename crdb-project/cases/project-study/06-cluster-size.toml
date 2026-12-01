@@ -1,0 +1,14 @@
+# Logical node count on the same host and the same RF.
+name = "study-cluster-size"
+nodes = 3
+rf = 3
+warehouses = 2
+workers = 8
+gateways = [0]
+warmup_seconds = 10
+duration_seconds = 60
+repetitions = 1
+
+[sweep]
+field = "nodes"
+values = [3, 5, 9]

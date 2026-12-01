@@ -34,6 +34,8 @@ Start with the run's `runs.csv` for **tpmC, operations per second, mean, p95, an
 
 If a process is forcibly killed, use `./bench.sh cleanup LAB_ID` with the Docker lab ID printed by that run. The command deletes the temporary database and network for that ID.
 
+The [project benchmark cases](cases/project-study/README.md) provide an ordered study with controls, run commands, and analysis guidance.
+
 ## Run with Minikube
 
 The experiment launcher runs test cases on the dedicated Minikube lab `crdb-lab`. It requires Python 3.11+, Docker, Minikube and kubectl. The database uses insecure SQL for this local lab.
