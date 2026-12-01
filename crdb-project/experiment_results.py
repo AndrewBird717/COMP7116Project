@@ -2,8 +2,17 @@
 
 import csv
 import json
+import math
 import statistics
 from collections import defaultdict
+
+RAFT_TRAFFIC_COUNTERS = {
+    "raft_sent_bytes", "raft_rcvd_bytes",
+    "raft_rcvd_app", "raft_rcvd_appresp", "raft_rcvd_vote", "raft_rcvd_voteresp",
+    "raft_rcvd_prevote", "raft_rcvd_prevoteresp", "raft_rcvd_heartbeat", "raft_rcvd_heartbeatresp",
+    "range_snapshots_sent_bytes", "range_snapshots_rcvd_bytes",
+    "range_snapshots_recovery_sent_bytes", "range_snapshots_recovery_rcvd_bytes",
+}
 
 INTERVAL_COLUMNS = [
     "gateway", "elapsed_s", "transaction", "cumulative_errors",
@@ -137,20 +146,33 @@ PHASE_COLUMNS = [
 
 def export_metrics(path, start, events):
     def rows():
+        previous = {}
         with (path / "metrics.jsonl").open() as file:
             for line in file:
                 sample = json.loads(line)
                 now = sample["monotonic_s"]
+                pod = sample["pod"]
+                before, counters = previous.get(pod, (now, {}))
+                captured = {}
                 for metric in sample["metrics"]:
                     name_labels, value = metric.rsplit(None, 1)
                     name, _, labels = name_labels.partition("{")
+                    rate = None
+                    if name in RAFT_TRAFFIC_COUNTERS and math.isfinite(count := float(value)):
+                        captured[name_labels] = count
+                        prior = counters.get(name_labels)
+                        if prior is not None and count >= prior and now > before:
+                            rate = round((count - prior) / (now - before), 3)
                     yield {
                         "at": sample["at"], "elapsed_s": round(now - start, 3),
                         "phase": phase_for(now, now, events) if now >= start else "startup",
-                        "pod": sample["pod"], "metric": name, "labels": labels.rstrip("}"), "value": value,
+                        "pod": pod, "metric": name, "labels": labels.rstrip("}"), "value": value,
+                        "rate_per_second": rate,
                     }
+                previous[pod] = (now, captured)
 
-    write_csv(path / "metrics.csv", rows(), ["at", "elapsed_s", "phase", "pod", "metric", "labels", "value"])
+    write_csv(path / "metrics.csv", rows(),
+              ["at", "elapsed_s", "phase", "pod", "metric", "labels", "value", "rate_per_second"])
 
 
 def summarize_run(path, gateways, starts, events):

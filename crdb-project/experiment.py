@@ -23,7 +23,7 @@ from itertools import combinations
 from pathlib import Path
 from uuid import uuid4
 
-from experiment_results import report, summarize_run
+from experiment_results import RAFT_TRAFFIC_COUNTERS, report, summarize_run
 
 HERE = Path(__file__).resolve().parent
 LAB = "crdb-lab"
@@ -382,23 +382,27 @@ def all_in_condition(manifests, resources, condition):
 def collect_metrics(config, docker, path, stop, started):
     def sample(node):
         command = database_command(docker, ["curl", "-fsS", "--max-time", "3", "http://localhost:8080/_status/vars"], node)
+        metrics = []
+        error = None
         try:
             response = run_command(command, timeout=6)
-            return [line for line in response.splitlines() if line.startswith(METRIC_PREFIXES)], None
+            for line in response.splitlines():
+                metric_name = line.partition("{")[0].partition(" ")[0]
+                if metric_name in RAFT_TRAFFIC_COUNTERS or line.startswith(METRIC_PREFIXES):
+                    metrics.append(line)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-            return [], str(exc)
+            error = str(exc)
+        now = time.monotonic()
+        return {
+            "at": timestamp(), "since_measurement_launch_s": round(now - started, 3), "monotonic_s": now,
+            "pod": "docker" if docker else node, "metrics": metrics, "error": error,
+        }
 
     nodes = [f"cockroachdb-{i}" for i in range(config["nodes"])]
     with path.open("w") as file, ThreadPoolExecutor(max_workers=min(len(nodes), 5)) as pool:
         while not stop.is_set():
-            now = timestamp()
-            elapsed = round(time.monotonic() - started, 3)
-            for node, (metrics, error) in zip(nodes, pool.map(sample, nodes)):
-                file.write(json.dumps({
-                    "at": now, "since_measurement_launch_s": elapsed,
-                    "monotonic_s": started + elapsed,
-                    "pod": "docker" if docker else node, "metrics": metrics, "error": error,
-                }) + "\n")
+            for measurement in pool.map(sample, nodes):
+                file.write(json.dumps(measurement) + "\n")
             file.flush()
             stop.wait(config["sample_seconds"])
 

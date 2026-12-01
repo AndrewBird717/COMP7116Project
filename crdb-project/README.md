@@ -80,6 +80,8 @@ For fault cases, use `events.json` and `chaos-status.jsonl` to check the control
 
 Set `sample_seconds` to configure periodic CockroachDB metric sampling, or use zero to disable it. `metrics.csv` contains tracked range, replica, Raft, contention and resource metrics. `metrics.jsonl` includes scrape failures. Some counters are host-wide, and Kubernetes pod CPU/memory snapshots require the metrics API. The metrics and client logs have different scopes. For example, workload errors are client-visible and contention or restart counters can include activity from other SQL sessions.
 
+To see Raft traffic spikes, set `sample_seconds = 5` near the top of the case file. In each trial's `metrics.csv`, filter to `raft_sent_bytes` and plot `rate_per_second` against `elapsed_s`, grouping by pod and store. To estimate cluster-wide traffic, sum the send rates across stores in the same time window. `raft_rcvd_bytes` gives the receive-side view. Plot `raft_rcvd_app` for AppendEntries message rates or `raft_rcvd_vote` and `raft_rcvd_prevote` for election activity. Raft message bytes exclude snapshots, so use `range_snapshots_sent_bytes` or `range_snapshots_recovery_sent_bytes` to identify snapshot catch-up traffic. These counters cover all ranges on each store. Rates average activity over each scrape interval and are blank across missing samples or observed counter resets.
+
 After a sweep, `report` writes:
 
 - `runs.csv` for individual trials, status and whole-run metrics.
