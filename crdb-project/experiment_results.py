@@ -87,7 +87,7 @@ def phase_metrics(intervals, starts, events):
     for row in intervals:
         ticks[(row["gateway"], row["elapsed_s"])].append(row)
     previous = defaultdict(lambda: (0, 0))
-    phases = defaultdict(lambda: [0.0, 0, 0.0])
+    phases = defaultdict(lambda: [0.0, 0, 0.0, 0.0])
     recovery_ticks = defaultdict(list)
     for (gateway, elapsed), rows in sorted(ticks.items()):
         before, errors_before = previous[gateway]
@@ -100,6 +100,8 @@ def phase_metrics(intervals, starts, events):
         phase = phase_for(begin, end, events)
         for row in rows:
             row["phase"] = phase
+            if row["transaction"] == "newOrder":
+                row["estimated_tpmc"] = round(row["inst_ops_s"] * 60, 2)
         if phase == "transition":
             continue
         seconds = elapsed - before
@@ -108,10 +110,11 @@ def phase_metrics(intervals, starts, events):
         phase_total[0] += tps * seconds
         phase_total[1] += max(0, errors - errors_before)
         phase_total[2] += seconds
+        phase_total[3] += sum(row["inst_ops_s"] for row in rows if row["transaction"] == "newOrder") * seconds
         if phase == "recovery":
             recovery_ticks[gateway].append((end, tps))
     rows = []
-    for (gateway, phase), (operations, errors, seconds) in phases.items():
+    for (gateway, phase), (operations, errors, seconds, new_orders) in phases.items():
         baseline = phases.get((gateway, "baseline"))
         baseline_tps = baseline[0] / baseline[2] if baseline else 0
         tps = operations / seconds
@@ -130,6 +133,7 @@ def phase_metrics(intervals, starts, events):
             "estimated_operations": round(operations, 1),
             "errors": errors,
             "estimated_ops_s": round(tps, 2),
+            "estimated_new_order_tpmc": round(new_orders * 60 / seconds, 2),
             "estimated_success_pct": round(100 * operations / (operations + errors), 2)
             if operations + errors else None,
             "change_vs_baseline_pct": round(100 * (tps / baseline_tps - 1), 2) if baseline_tps else None,
@@ -139,7 +143,7 @@ def phase_metrics(intervals, starts, events):
 
 
 PHASE_COLUMNS = [
-    "gateway", "phase", "sampled_s", "estimated_operations", "errors", "estimated_ops_s",
+    "gateway", "phase", "sampled_s", "estimated_operations", "errors", "estimated_ops_s", "estimated_new_order_tpmc",
     "estimated_success_pct", "change_vs_baseline_pct", "seconds_to_90pct_baseline",
 ]
 
@@ -190,10 +194,11 @@ def summarize_run(path, gateways, starts, events):
             summaries.append({
                 "gateway": gateway, **tpcc,
                 **{key: aggregate[key] for key in ("operations", "errors", "ops_s", "mean_ms", "p95_ms", "p99_ms")},
+                "new_order_mean_ms": new_order["mean_ms"] if new_order else None,
                 "new_order_p95_ms": new_order["p95_ms"] if new_order else None,
             })
     phases = phase_metrics(intervals, starts, events)
-    write_csv(path / "intervals.csv", intervals, [*INTERVAL_COLUMNS, "phase"])
+    write_csv(path / "intervals.csv", intervals, [*INTERVAL_COLUMNS, "phase", "estimated_tpmc"])
     write_csv(path / "transactions.csv", totals, TOTAL_COLUMNS)
     write_csv(path / "phases.csv", phases, PHASE_COLUMNS)
     if starts and (path / "metrics.jsonl").exists():
@@ -206,7 +211,7 @@ def report(root):
     if not paths:
         raise ValueError(f"No runs found under {root}")
     rows, phase_rows, groups, configs = [], [], defaultdict(list), {}
-    metrics = ("tpmc", "ops_s", "errors", "p95_ms", "p99_ms", "new_order_p95_ms")
+    metrics = ("tpmc", "ops_s", "errors", "mean_ms", "p95_ms", "p99_ms", "new_order_mean_ms", "new_order_p95_ms")
     for path in paths:
         run = json.loads(path.read_text())
         config = run["config"].copy()
@@ -252,7 +257,7 @@ def report(root):
     control_fields = list(next(iter(configs.values())))
     write_csv(root / "runs.csv", rows, [
         "run", *control_fields, "gateway", "status", "repetition", "seed", "failure", *metrics,
-        "efficiency_pct", "operations", "mean_ms",
+        "efficiency_pct", "operations",
     ])
     write_csv(root / "comparison.csv", comparisons, [
         *control_fields, "gateway", "completed", "other",

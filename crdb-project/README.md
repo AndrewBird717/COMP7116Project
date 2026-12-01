@@ -1,8 +1,44 @@
 # CockroachDB / TPC-C / Chaos Mesh lab
 
+## Run on one machine with Docker
+
+On Linux with Docker running and Python 3.11 or newer, enter `crdb-project/` and run:
+
+```bash
+./bench.sh
+```
+
+The script reads [local.toml](local.toml), starts three CockroachDB 24.3.0 containers on a private Docker network, loads one warehouse, and benchmarks eight workers. Each trial uses a fresh cluster and dataset, including repetitions and sweeps. The runner removes the trial containers and database data when it exits and saves the reports under `results/local/`. The first run downloads the CockroachDB image if needed.
+
+| Command | What it does |
+|---|---|
+| `./bench.sh run my-case.toml` | Runs the case and generates reports. Copy `local.toml` and edit the settings you need. |
+| `./bench.sh run cases/local-nine-node.toml` | Runs nine nodes, ten warehouses, eight workers, and RFs 1, 3, 5, and 6. |
+| `./bench.sh run cases/local-outage.toml` | Stops and restarts one database node during measurement. |
+| `./bench.sh plan my-case.toml` | Prints the effective settings and sweep values offline. |
+| `./bench.sh doctor my-case.toml` | Checks Docker and any Linux traffic controls required by the case. |
+| `./bench.sh cluster my-case.toml` | Starts and loads a single configuration for inspection. Prints the SQL command to run in another terminal. Ctrl+C removes the temporary cluster. |
+| `./bench.sh report` | Rebuilds the combined reports under `results/local/`. Pass a results directory to report on just that directory. |
+
+Set `nodes` and `rf` independently. All database containers and the workload client share the machine's resources. Large configurations are accepted and depend on the host having enough memory, CPU, and disk. Adjust `gomaxprocs`, cache, SQL memory, and optional Docker CPU and memory caps per node in `local.toml`. A zero Docker cap leaves that limit unset. Use `range_min_mib` and `range_max_mib` to set the TPC-C zone thresholds. CockroachDB 24.3 requires a maximum of at least 64 MiB. The runner saves the effective zone and actual range placement.
+
+The same TOML file controls workers, warehouses, timing, repetitions, seed, think time, isolation, SQL gateways, metric sampling, and faults. To run a sweep, add a `[sweep]` table with `field` and `values` or use flags:
+
+```bash
+./bench.sh run local.toml --sweep workers --values '[1,5,10,25]'
+```
+
+For an outage, set `fault.kind = "failure"` and select the zero-based node ordinals in `fault.targets`. The runner stops those containers, then restarts them with their data. For `latency`, `loss`, and `partition`, the first run builds a small helper that applies Linux traffic controls inside the lab containers. Run `./bench.sh doctor my-case.toml` before those cases. The Docker host kernel needs `sch_netem`, `sch_prio`, and `cls_u32`. On Ubuntu, use `sudo modprobe sch_netem`, `sudo modprobe sch_prio`, and `sudo modprobe cls_u32` if the check reports missing support. The helper changes only lab peer links. An empty latency/loss target list selects all peer links. Partition groups must cover every database node once.
+
+Start with the run's `runs.csv` for **tpmC, operations per second, mean, p95, and p99 transaction latency**, including New Order mean and p95. `comparison.csv` reports the mean and sample standard deviation across repetitions. Each trial folder includes per-transaction and per-second CSVs, raw workload output and histograms, CockroachDB logs, and, when enabled, Raft and resource metrics. For fault cases, `events.json` marks when the fault was applied and removed, and `phases.csv` summarizes New Order throughput for each phase. The benchmark counts all transaction types in operations/sec and counts New Orders in tpmC.
+
+If a process is forcibly killed, use `./bench.sh cleanup LAB_ID` with the Docker lab ID printed by that run. The command deletes the temporary database and network for that ID.
+
+## Run with Minikube
+
 The experiment launcher runs test cases on the dedicated Minikube lab `crdb-lab`. It requires Python 3.11+, Docker, Minikube and kubectl. The database uses insecure SQL for this local lab.
 
-## Drop a case to run it
+### Drop a case to run it
 
 From `crdb-project/`, run:
 

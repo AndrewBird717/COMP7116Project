@@ -8,7 +8,6 @@ import json
 import os
 import platform
 import re
-import shlex
 import signal
 import subprocess
 import sys
@@ -23,13 +22,13 @@ from itertools import combinations
 from pathlib import Path
 from uuid import uuid4
 
+from docker_lab import DockerLab
 from experiment_results import RAFT_TRAFFIC_COUNTERS, report, summarize_run
+from lab_commands import CRDB, SERVICE, run_command
 
 HERE = Path(__file__).resolve().parent
 LAB = "crdb-lab"
 KUBECTL = ["kubectl", "--context", LAB, "-n", LAB]
-CRDB = "/cockroach/cockroach"
-SERVICE = "cockroachdb-public"
 STARTED = b"creating load generator... done"
 TABLES = ("warehouse", "district", "customer", "history", "order", "new_order", "item", "stock", "order_line")
 METRIC_PREFIXES = (
@@ -42,16 +41,21 @@ DEFAULTS = {
     "name": "baseline", "nodes": 3, "rf": 3, "warehouses": 10, "workers": 25,
     "warmup_seconds": 120, "duration_seconds": 300, "repetitions": 1, "seed": 42,
     "wait": False, "isolation": "serializable", "sample_seconds": 15, "gateways": [],
-    "statement_timeout_seconds": 0,
+    "statement_timeout_seconds": 0, "range_min_mib": 0, "range_max_mib": 0,
 }
 FAULT_DEFAULTS = {
     "kind": "none", "at_seconds": 60, "duration_seconds": 60, "latency_ms": 25,
     "loss_percent": 1, "targets": [], "groups": [],
 }
 LAUNCH_DEFAULTS = {"warehouses": 1, "workers": 5, "warmup_seconds": 10, "duration_seconds": 30}
+LOCAL_DEFAULTS = {
+    "warehouses": 1, "workers": 8, "warmup_seconds": 5, "duration_seconds": 30, "sample_seconds": 5,
+    "node_cpus": 0, "node_memory_mib": 0, "gomaxprocs": 2, "cache_mib": 64, "sql_memory_mib": 128,
+    "startup_timeout_seconds": 180, "load_timeout_seconds": 1800, "replication_timeout_seconds": 300,
+}
 
 
-def validate(config, docker):
+def validate(config, docker, *, local=False):
     fault = config["fault"]
     for key, default in DEFAULTS.items():
         if type(config[key]) is not type(default):
@@ -72,6 +76,12 @@ def validate(config, docker):
         raise ValueError("seed plus repetitions exceeds CockroachDB's seed range")
     if config["rf"] > config["nodes"]:
         raise ValueError("rf cannot exceed nodes")
+    if config["range_min_mib"] < 0 or config["range_max_mib"] < 0:
+        raise ValueError("range_min_mib and range_max_mib must be nonnegative (0 keeps the default)")
+    if config["range_max_mib"] and config["range_max_mib"] < 64:
+        raise ValueError("CockroachDB 24.3 requires a range_max_mib of at least 64")
+    if config["range_max_mib"] and config["range_min_mib"] >= config["range_max_mib"]:
+        raise ValueError("range_min_mib must be less than range_max_mib")
     if config["isolation"] not in {"serializable", "read_committed"}:
         raise ValueError("isolation must be serializable or read_committed")
     if fault["kind"] not in {"none", "latency", "loss", "failure", "partition"}:
@@ -108,6 +118,19 @@ def validate(config, docker):
     if docker:
         if config["nodes"] != 1 or config["rf"] != 1 or active_fault(fault) or config["gateways"]:
             raise ValueError("Docker mode requires nodes=1, rf=1, no active fault and no explicit gateways")
+    elif local:
+        if config["rf"] == 2:
+            raise ValueError("CockroachDB 24.3 supports one voter or at least three voters per range")
+        if active_fault(fault) and fault["kind"] in {"latency", "loss"} and config["nodes"] < 2:
+            raise ValueError("An inter-node network fault needs at least two nodes")
+        cpus = config["node_cpus"]
+        if type(cpus) not in (int, float) or not 0 <= cpus < float("inf"):
+            raise ValueError("node_cpus must be a finite number of CPUs (0 leaves it unlimited)")
+        for key in ("node_memory_mib", "gomaxprocs", "cache_mib", "sql_memory_mib",
+                    "startup_timeout_seconds", "load_timeout_seconds", "replication_timeout_seconds"):
+            minimum = 0 if key == "node_memory_mib" else 1
+            if type(config[key]) is not int or config[key] < minimum:
+                raise ValueError(f"{key} must be an integer of at least {minimum}")
     elif config["nodes"] < 3:
         raise ValueError("the Kubernetes lab requires at least three database pods")
 
@@ -120,12 +143,13 @@ def active_fault(fault):
 
 
 def gateways(config, docker):
-    if docker:
+    if isinstance(docker, str):
         return {"docker": "localhost"}
     ordinals = config["gateways"]
     if not ordinals and config["fault"]["kind"] == "partition":
         ordinals = [group[0] for group in config["fault"]["groups"]]
-    return {str(i): f"cockroachdb-{i}.cockroachdb" for i in ordinals} or {"service": SERVICE}
+    suffix = "" if isinstance(docker, DockerLab) else ".cockroachdb"
+    return {str(i): f"cockroachdb-{i}{suffix}" for i in ordinals} or {"service": SERVICE}
 
 
 def read_configs(args, source=None):
@@ -138,11 +162,15 @@ def read_configs(args, source=None):
     fault = loaded.pop("fault", {})
     if not isinstance(fault, dict):
         raise ValueError("fault must be a TOML table")
-    unknown = sorted((loaded.keys() - DEFAULTS.keys()) | {f"fault.{key}" for key in fault.keys() - FAULT_DEFAULTS.keys()})
+    local = args.command == "local"
+    defaults = DEFAULTS | {"launch": LAUNCH_DEFAULTS, "local": LOCAL_DEFAULTS}.get(args.command, {})
+    if local and "rf" not in loaded and type(loaded.get("nodes")) is int and loaded["nodes"] < 3:
+        defaults["rf"] = 1
+    unknown = sorted((loaded.keys() - defaults.keys()) | {f"fault.{key}" for key in fault.keys() - FAULT_DEFAULTS.keys()})
     if unknown:
         raise ValueError(f"Unknown settings: {', '.join(unknown)}")
-    defaults = DEFAULTS | LAUNCH_DEFAULTS if args.command == "launch" else DEFAULTS
-    config = {**defaults, **loaded, "fault": {**FAULT_DEFAULTS, **fault}}
+    fault_defaults = FAULT_DEFAULTS | ({"at_seconds": 10, "duration_seconds": 10} if local else {})
+    config = {**defaults, **loaded, "fault": {**fault_defaults, **fault}}
     if bool(getattr(args, "sweep", None)) != bool(getattr(args, "values", None)):
         raise ValueError("use --sweep and --values together")
     sweep_field = getattr(args, "sweep", None) or sweep.get("field")
@@ -161,7 +189,7 @@ def read_configs(args, source=None):
     else:
         configs = [config]
     for case in configs:
-        validate(case, args.docker)
+        validate(case, args.docker, local=local)
     if args.command == "launch" or getattr(args, "grow", False):
         sizes = [case["nodes"] for case in configs]
         if sizes != sorted(sizes):
@@ -169,23 +197,20 @@ def read_configs(args, source=None):
     return configs
 
 
-def run_command(command, *, timeout=20, data=None):
-    command = list(map(str, command))
-    process = subprocess.run(command, text=True, input=data, capture_output=True, timeout=timeout)
-    if process.returncode:
-        output = "\n".join(part.strip() for part in (process.stdout, process.stderr) if part.strip())
-        raise RuntimeError(f"{shlex.join(command)} exited {process.returncode}: {output}")
-    return process.stdout
-
-
 def database_command(docker, args, pod="workload"):
+    if isinstance(docker, DockerLab):
+        return docker.command(pod, args)
     prefix = ["docker", "exec", docker] if docker else [*KUBECTL, "exec", pod, "--"]
     return [*prefix, *args]
 
 
+def sql_host(docker):
+    return "localhost" if isinstance(docker, str) else SERVICE
+
+
 def sql(docker, query, host=None, *, timeout=20):
     return run_command(database_command(docker, [
-        CRDB, "sql", "--insecure", f"--host={host or ('localhost' if docker else SERVICE)}:26257",
+        CRDB, "sql", "--insecure", f"--host={host or sql_host(docker)}:26257",
         "--format=csv", "-e", query,
     ]), timeout=timeout)
 
@@ -216,6 +241,15 @@ def dataset_count(docker, database="tpcc"):
 
 
 def check_cluster(config, docker, grow=False):
+    if isinstance(docker, DockerLab):
+        deadline = time.monotonic() + config["startup_timeout_seconds"]
+        while True:
+            try:
+                return live_node_ids(config, docker)
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"CockroachDB did not become ready: {exc}") from exc
+                time.sleep(2)
     if not docker:
         statefulset = json.loads(run_command([*KUBECTL, "get", "statefulset", "cockroachdb", "-o", "json"]))
         current = statefulset["spec"]["replicas"]
@@ -232,8 +266,8 @@ def check_cluster(config, docker, grow=False):
 
 def live_node_ids(config, docker):
     text = run_command(database_command(docker, [
-        CRDB, "node", "status", "--insecure", f"--host={'localhost' if docker else SERVICE}:26257", "--format=csv",
-    ]))
+        CRDB, "node", "status", "--insecure", f"--host={sql_host(docker)}:26257", "--format=csv",
+    ]), timeout=10 if isinstance(docker, DockerLab) else 20)
     nodes = {int(row["id"]) for row in csv_rows(text)
              if row["is_live"] == "true" and row["is_available"] == "true"}
     if len(nodes) != config["nodes"]:
@@ -249,7 +283,7 @@ def init_dataset(config, docker):
         return
     if count is not None:
         raise RuntimeError(f"Existing TPC-C dataset has {count} warehouses. Use a fresh lab for a different size.")
-    url = f"postgresql://root@{'localhost' if docker else SERVICE}:26257?sslmode=disable"
+    url = f"postgresql://root@{sql_host(docker)}:26257?sslmode=disable"
     subprocess.run(database_command(docker, [
         CRDB, "workload", "init", "tpcc", "--data-loader=INSERT", "--init-conns=2",
         f"--warehouses={config['warehouses']}", f"--seed={config['seed']}", url,
@@ -275,39 +309,69 @@ def ranges_match(text, live, rf):
 RANGES = "SELECT range_id, voting_replicas, replicas, lease_holder FROM [SHOW RANGES FROM DATABASE {} WITH DETAILS]"
 
 
-def replication_policy_matches(docker, target, path, database="tpcc"):
+def replication_policy_matches(docker, settings, path, database):
     zone = sql(docker, f"SHOW ZONE CONFIGURATION FOR DATABASE {database}")
     path.write_text(zone)
     rows = csv_rows(zone)
     if len(rows) != 1:
         return False
-    settings = dict(re.findall(r"(?m)^\s*(num_replicas|num_voters)\s*=\s*(\d+)\b",
-                               rows[0]["raw_config_sql"]))
-    replicas = int(settings.get("num_replicas", 0))
-    voters = int(settings.get("num_voters", 0)) or replicas
-    return replicas == voters == target
+    observed = {
+        key: int(value) for key, value in re.findall(
+            r"(?m)^\s*(num_replicas|num_voters|range_min_bytes|range_max_bytes)\s*=\s*(\d+)\b",
+            rows[0]["raw_config_sql"],
+        )
+    }
+    if not observed.get("num_voters"):
+        observed["num_voters"] = observed.get("num_replicas")
+    return all(observed.get(key) == value for key, value in settings.items())
+
+
+def configure_replication(config, docker, path, database):
+    target = config["rf"]
+    settings = {"num_replicas": target, "num_voters": target}
+    maximum = config["range_max_mib"]
+    minimum = config["range_min_mib"] or maximum // 4
+    if minimum:
+        settings["range_min_bytes"] = minimum * 2**20
+    if maximum:
+        settings["range_max_bytes"] = maximum * 2**20
+    if replication_policy_matches(docker, settings, path, database):
+        return
+    changes = ", ".join(f"{key}={value}" for key, value in settings.items())
+    try:
+        sql(docker, f"ALTER DATABASE {database} CONFIGURE ZONE USING {changes}", timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            applied = replication_policy_matches(docker, settings, path, database)
+        except (RuntimeError, subprocess.TimeoutExpired) as check_error:
+            raise RuntimeError(f"RF={target} update timed out and the policy could not be verified: "
+                               f"{check_error}") from exc
+        if not applied:
+            raise RuntimeError(f"RF={target} update timed out and the current policy still differs. See {path}") from exc
+    else:
+        if not replication_policy_matches(docker, settings, path, database):
+            raise RuntimeError(f"RF={target} policy could not be confirmed. See {path}")
+
+
+def load_fresh_dataset(config, docker, path, database="tpcc"):
+    sql(docker, f"CREATE DATABASE {database}")
+    configure_replication(config, docker, path / "replication-policy.csv", database)
+    print(f"Loading {config['warehouses']} TPC-C warehouse(s). Log: {path / 'dataset-load.log'}", flush=True)
+    url = f"postgresql://root@{sql_host(docker)}:26257?sslmode=disable"
+    command = database_command(docker, [
+        CRDB, "workload", "init", "tpcc", f"--db={database}", "--data-loader=INSERT", "--init-conns=1",
+        f"--warehouses={config['warehouses']}", f"--seed={config['seed']}", url,
+    ])
+    with (path / "dataset-load.log").open("w") as log:
+        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
+                       timeout=config["load_timeout_seconds"])
 
 
 def ready_ranges(config, docker, live, path, *, update, database="tpcc"):
     target = config["rf"]
-    policy_path = path.with_name("replication-policy.csv")
-    if update and not replication_policy_matches(docker, target, policy_path, database):
-        try:
-            sql(docker, f"ALTER DATABASE {database} CONFIGURE ZONE USING num_replicas={target}, num_voters={target}",
-                timeout=120)
-        except subprocess.TimeoutExpired as exc:
-            try:
-                applied = replication_policy_matches(docker, target, policy_path, database)
-            except (RuntimeError, subprocess.TimeoutExpired) as check_error:
-                raise RuntimeError(f"RF={target} update timed out and the policy could not be verified: "
-                                   f"{check_error}") from exc
-            if not applied:
-                raise RuntimeError(f"RF={target} update timed out and the current policy still differs. "
-                                   f"See {policy_path}") from exc
-        else:
-            if not replication_policy_matches(docker, target, policy_path, database):
-                raise RuntimeError(f"RF={target} policy could not be confirmed. See {policy_path}")
-    deadline = time.monotonic() + 300
+    if update:
+        configure_replication(config, docker, path.with_name("replication-policy.csv"), database)
+    deadline = time.monotonic() + config.get("replication_timeout_seconds", 300)
     consecutive = 0
     while True:
         try:
@@ -395,7 +459,7 @@ def collect_metrics(config, docker, path, stop, started):
         now = time.monotonic()
         return {
             "at": timestamp(), "since_measurement_launch_s": round(now - started, 3), "monotonic_s": now,
-            "pod": "docker" if docker else node, "metrics": metrics, "error": error,
+            "pod": "docker" if isinstance(docker, str) else node, "metrics": metrics, "error": error,
         }
 
     nodes = [f"cockroachdb-{i}" for i in range(config["nodes"])]
@@ -409,10 +473,12 @@ def collect_metrics(config, docker, path, stop, started):
 
 def snapshot(docker, path, stage):
     commands = {"node-status": database_command(docker, [
-        CRDB, "node", "status", "--insecure", f"--host={'localhost' if docker else SERVICE}:26257",
+        CRDB, "node", "status", "--insecure", f"--host={sql_host(docker)}:26257",
         "--ranges", "--stats", "--format=csv",
     ])}
-    if docker:
+    if isinstance(docker, DockerLab):
+        commands.update(docker.stats_commands())
+    elif docker:
         commands["container-resources"] = ["docker", "stats", "--no-stream", "--format", "{{json .}}", docker]
         commands["docker-host"] = ["docker", "info", "--format", "{{.NCPU}} CPUs, {{.MemTotal}} bytes RAM"]
     else:
@@ -434,7 +500,7 @@ def snapshot(docker, path, stage):
             (path / f"{stage}-{name}.error").write_text(str(exc))
 
 
-def workload(config, docker, path, clients, seed, manifests, starts, events, stage, database="tpcc"):
+def workload(config, docker, path, clients, seed, manifests, starts, events, stage, database="tpcc", local_fault=None):
     measuring = stage == "workload"
     duration = config["duration_seconds" if measuring else "warmup_seconds"]
     if not duration:
@@ -446,6 +512,7 @@ def workload(config, docker, path, clients, seed, manifests, starts, events, sta
     elapsed_start = time.monotonic()
     origin = None
     attempted_fault = False
+    fault_active = bool(manifests) or local_fault is not None
     next_poll = 0
     injected = recovered = None
     metrics_stop = threading.Event()
@@ -512,15 +579,24 @@ def workload(config, docker, path, clients, seed, manifests, starts, events, sta
                 raise RuntimeError(f"{stage} clients did not start within 90 seconds")
             if origin is not None and now - origin > duration + 30:
                 raise RuntimeError(f"{stage} exceeded its completion deadline")
-            if manifests and origin is not None:
+            if fault_active and origin is not None:
                 if not attempted_fault and now >= origin + config["fault"]["at_seconds"]:
                     if any(process.poll() is not None for process in processes.values()):
                         raise RuntimeError("A workload client finished before fault injection")
                     attempted_fault = True
                     event("fault_requested")
-                    run_command([*KUBECTL, "create", "-f", "-"], data=manifest)
-                    event("fault_created")
-                if attempted_fault and recovered is None and now >= next_poll:
+                    if local_fault:
+                        local_fault.change(restore=False)
+                        injected = event("fault_observed_injected")
+                    else:
+                        run_command([*KUBECTL, "create", "-f", "-"], data=manifest)
+                        event("fault_created")
+                if (local_fault and injected is not None and recovered is None
+                        and now >= injected + config["fault"]["duration_seconds"]):
+                    event("fault_restore_requested")
+                    local_fault.change(restore=True)
+                    recovered = event("fault_observed_recovered")
+                elif manifests and attempted_fault and recovered is None and now >= next_poll:
                     next_poll = now + 1
                     try:
                         resources = chaos_status(manifests)
@@ -536,11 +612,15 @@ def workload(config, docker, path, clients, seed, manifests, starts, events, sta
             time.sleep(0.2)
         if len(starts) != len(clients):
             raise RuntimeError(f"Could not detect the workload start in all {stage} logs")
-        if manifests and (injected is None or recovered is None):
-            raise RuntimeError("Chaos Mesh did not confirm full injection and recovery during measurement")
+        if fault_active and (injected is None or recovered is None):
+            raise RuntimeError("The experiment did not confirm both fault injection and removal during measurement")
     finally:
         try:
-            if attempted_fault:
+            if local_fault and attempted_fault and recovered is None:
+                event("fault_cleanup_requested")
+                local_fault.change(restore=True)
+                event("fault_cleanup_complete")
+            elif manifests and attempted_fault:
                 # All names are generated for this run, so a partial create can also be cleaned up.
                 event("fault_cleanup_requested")
                 run_command([*KUBECTL, "delete", "--ignore-not-found", "--wait=true", "--timeout=30s", "-f", "-"],
@@ -590,19 +670,30 @@ def ensure_no_chaos():
             raise RuntimeError(f"Remove existing {kind} objects from {LAB} before measuring: {names}")
 
 
+def prepare_docker_trial(config, docker, path, database="tpcc"):
+    docker.start(path)
+    live = check_cluster(config, docker)
+    load_fresh_dataset(config, docker, path, database)
+    return live
+
+
 def run_case(config, docker, root, repetition, grow, database="tpcc"):
     token = uuid4().hex[:12]
     path = root / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{config['name']}-{token}")
     seed = config["seed"] + repetition - 1
     clients = gateways(config, docker)
-    manifests = manifest_for(config, token)
+    local = isinstance(docker, DockerLab)
+    manifests = [] if local else manifest_for(config, token)
     path.mkdir(parents=True, exist_ok=False)
     state = {
         "config": config, "seed": seed, "repetition": repetition,
-        "backend": "docker" if docker else "kubernetes", "gateways": clients, "database": database,
+        "backend": "docker-cluster" if local else ("docker" if docker else "kubernetes"),
+        "gateways": clients, "database": database,
         "runner_host": platform.node(), "runner_platform": platform.platform(),
         "status": "running", "started_at": timestamp(),
     }
+    if local:
+        state["docker_lab"] = docker.token
     write_json(path / "run.json", state)
     print(f"{config['name']} repetition {repetition} → {path}", flush=True)
     starts, events = {}, []
@@ -610,7 +701,7 @@ def run_case(config, docker, root, repetition, grow, database="tpcc"):
     try:
         if not docker:
             ensure_no_chaos()
-        live = check_cluster(config, docker, grow)
+        live = prepare_docker_trial(config, docker, path, database) if local else check_cluster(config, docker, grow)
         count = dataset_count(docker, database)
         if count != config["warehouses"]:
             raise RuntimeError(f"Expected {config['warehouses']} warehouses, found {count}. Use experiment.py init.")
@@ -622,20 +713,30 @@ def run_case(config, docker, root, repetition, grow, database="tpcc"):
                 raise RuntimeError(f"Gateway {gateway} did not confirm isolation {isolation}")
         state["cockroach_version"] = run_command(database_command(docker, [CRDB, "version"]))
         state["server_version"] = csv_rows(sql(docker, "SELECT version() AS version"))[0]["version"]
-        state["git_commit"] = run_command(["git", "-C", HERE, "rev-parse", "HEAD"]).strip()
-        state["git_dirty"] = bool(run_command(["git", "-C", HERE, "status", "--porcelain"]).strip())
+        try:
+            state["git_commit"] = run_command(["git", "-C", HERE, "rev-parse", "HEAD"]).strip()
+            state["git_dirty"] = bool(run_command(["git", "-C", HERE, "status", "--porcelain"]).strip())
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            state.setdefault("git_commit", None)
         ready_ranges(config, docker, live, path / "ranges-before.csv", update=True, database=database)
+        local_fault = None
+        if local and active_fault(config["fault"]):
+            local_fault = docker.preparation_fault()
+            write_json(path / "fault-plan.json", local_fault.plan())
         if manifests:
             manifest = json.dumps({"apiVersion": "v1", "kind": "List", "items": manifests})
             (path / "chaos.json").write_text(manifest + "\n")
             run_command([*KUBECTL, "create", "--dry-run=server", "-f", "-"], data=manifest)
         snapshot(docker, path, "before")
+        if local:
+            print(f"Running {config['duration_seconds']}s measurement with {config['workers']} workers"
+                  f" after {config['warmup_seconds']}s warm-up", flush=True)
         workload(config, docker, path, clients, seed, [], {}, events, "warmup", database)
         if config["warmup_seconds"]:
             ready_ranges(config, docker, live, path / "ranges-at-measurement.csv", update=False, database=database)
-        workload(config, docker, path, clients, seed, manifests, starts, events, "workload", database)
-        if manifests:
-            recovered_nodes = live_node_ids(config, docker)
+        workload(config, docker, path, clients, seed, manifests, starts, events, "workload", database, local_fault)
+        if manifests or local_fault:
+            recovered_nodes = check_cluster(config, docker) if local else live_node_ids(config, docker)
             ready_ranges(config, docker, recovered_nodes, path / "ranges-after.csv", update=False, database=database)
     except (Exception, KeyboardInterrupt) as exc:
         error = exc
@@ -660,7 +761,7 @@ def run_case(config, docker, root, repetition, grow, database="tpcc"):
         raise error
     for client in state["clients"]:
         print(f"  {client['gateway']}: {client['tpmc']} tpmC, {client['ops_s']} ops/s, "
-              f"p95 {client['p95_ms']} ms, {client['errors']} errors")
+              f"mean {client['mean_ms']} ms, p95 {client['p95_ms']} ms, {client['errors']} errors")
 
 
 def cli():
