@@ -116,18 +116,24 @@ class DockerLab:
         seeds = ",".join(f"cockroachdb-{i}:26257" for i in range(min(config["nodes"], 3)))
         for i in range(config["nodes"]):
             alias = f"cockroachdb-{i}"
-            startup = ["start-single-node"] if config["nodes"] == 1 else ["start", f"--join={seeds}"]
             docker(
                 "run", "--detach", "--name", self.container(alias), "--label", self.label, "--network", self.name,
                 "--network-alias", alias, "--network-alias", SERVICE,
-                "--env", f"GOMAXPROCS={config['gomaxprocs']}", *limits, IMAGE, *startup, "--insecure",
+                "--env", f"GOMAXPROCS={config['gomaxprocs']}", *limits, IMAGE, "start", f"--join={seeds}", "--insecure",
                 "--listen-addr=0.0.0.0:26257", f"--advertise-addr={alias}:26257",
                 "--http-addr=0.0.0.0:8080", "--store=/cockroach/data",
                 f"--cache={config['cache_mib']}MiB", f"--max-sql-memory={config['sql_memory_mib']}MiB",
                 timeout=120,
             )
-        if config["nodes"] > 1:
-            self.initialize_cluster()
+        self.initialize_cluster()
+
+    def check_running(self):
+        nodes = [self.container(f"cockroachdb-{i}") for i in range(self.config["nodes"])]
+        status = docker("inspect", "--format", "{{.Name}} {{.State.Status}} {{.State.ExitCode}}", *nodes)
+        for line in status.splitlines():
+            name, state, code = line.split()
+            if state != "running":
+                raise RuntimeError(f"{name.lstrip('/')} is {state} (exit code {code}). See {self.path} for node logs.")
 
     def initialize_cluster(self):
         deadline = time.monotonic() + self.config["startup_timeout_seconds"]
@@ -141,6 +147,7 @@ class DockerLab:
                 if "already initialized" in str(exc).lower():
                     return
                 error = str(exc)
+                self.check_running()
             time.sleep(1)
         raise RuntimeError(f"CockroachDB did not initialize. See the node logs in {self.path}. {error}")
 

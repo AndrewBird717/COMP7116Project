@@ -247,6 +247,7 @@ def check_cluster(config, docker, grow=False):
             try:
                 return live_node_ids(config, docker)
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                docker.check_running()
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"CockroachDB did not become ready: {exc}") from exc
                 time.sleep(2)
