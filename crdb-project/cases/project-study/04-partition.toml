@@ -1,0 +1,21 @@
+# Two gateways with four workers each, including in the healthy control.
+name = "study-partition"
+nodes = 3
+rf = 3
+warehouses = 2
+workers = 8
+gateways = [0, 2]
+warmup_seconds = 10
+duration_seconds = 90
+statement_timeout_seconds = 5
+repetitions = 1
+
+[fault]
+kind = "partition"
+at_seconds = 20
+duration_seconds = 25
+groups = [[0, 1], [2]]
+
+[sweep]
+field = "fault.kind"
+values = ["none", "partition"]

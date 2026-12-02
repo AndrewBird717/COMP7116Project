@@ -1,0 +1,14 @@
+# Check where extra concurrency starts raising tail latency.
+name = "study-worker-pressure"
+nodes = 3
+rf = 3
+warehouses = 2
+workers = 8
+gateways = [0]
+warmup_seconds = 10
+duration_seconds = 60
+repetitions = 1
+
+[sweep]
+field = "workers"
+values = [1, 8, 16, 32]

@@ -1,0 +1,21 @@
+# Use the same failed ordinals and surviving SQL gateway at both RFs.
+name = "study-rf5-vs-rf6-outage"
+nodes = 9
+rf = 5
+warehouses = 2
+workers = 8
+gateways = [0]
+warmup_seconds = 10
+duration_seconds = 90
+statement_timeout_seconds = 5
+repetitions = 1
+
+[fault]
+kind = "failure"
+at_seconds = 20
+duration_seconds = 25
+targets = [6, 7, 8]
+
+[sweep]
+field = "rf"
+values = [5, 6]

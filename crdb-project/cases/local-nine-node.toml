@@ -1,0 +1,12 @@
+name = "nine-node-rf"
+nodes = 9
+rf = 1
+warehouses = 10
+workers = 8
+warmup_seconds = 15
+duration_seconds = 60
+repetitions = 1
+
+[sweep]
+field = "rf"
+values = [1, 3, 5, 6]

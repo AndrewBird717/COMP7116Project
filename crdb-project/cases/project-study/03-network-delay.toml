@@ -1,0 +1,21 @@
+# An empty target list applies delay in each direction on every DB peer link.
+name = "study-network-delay"
+nodes = 3
+rf = 3
+warehouses = 2
+workers = 8
+gateways = [0]
+warmup_seconds = 10
+duration_seconds = 90
+statement_timeout_seconds = 5
+repetitions = 1
+
+[fault]
+kind = "latency"
+at_seconds = 20
+duration_seconds = 25
+targets = []
+
+[sweep]
+field = "fault.latency_ms"
+values = [0, 25, 50, 100]

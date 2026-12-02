@@ -1,0 +1,42 @@
+# Run with ./bench.sh. Edit the values you want to change.
+name = "local-baseline"
+nodes = 3
+rf = 3
+warehouses = 1
+workers = 8
+warmup_seconds = 5
+duration_seconds = 30
+repetitions = 1
+
+seed = 42
+wait = false
+isolation = "serializable" # or "read_committed"
+gateways = []             # [] uses the shared SQL DNS name; [0] pins the client to node 0
+sample_seconds = 5        # 0 disables CockroachDB metric sampling
+statement_timeout_seconds = 0
+range_min_mib = 0         # 0 keeps the default, or infers a minimum from an explicit maximum
+range_max_mib = 0         # 0 keeps the CockroachDB default; the minimum supported maximum is 64
+
+# These settings apply to each database node.
+node_cpus = 0             # 0 leaves the Docker CPU cap unset; decimals such as 1.5 are accepted
+node_memory_mib = 0       # 0 leaves the Docker memory cap unset
+gomaxprocs = 2
+cache_mib = 64
+sql_memory_mib = 128
+startup_timeout_seconds = 180
+load_timeout_seconds = 1800
+replication_timeout_seconds = 300
+
+[fault]
+kind = "none"             # none, failure, latency, loss, partition
+at_seconds = 10
+duration_seconds = 10
+targets = []              # failure: nodes to stop; latency/loss: selected nodes vs peers, or [] for all links
+latency_ms = 25           # added one-way latency
+loss_percent = 1
+groups = []               # partition: e.g. [[0, 1], [2]] covers all three nodes
+
+# Uncomment these lines to run a fresh trial for each value.
+# [sweep]
+# field = "workers"
+# values = [1, 5, 10, 25]

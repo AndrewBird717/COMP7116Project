@@ -1,0 +1,15 @@
+name = "node-outage"
+nodes = 3
+rf = 3
+warehouses = 1
+workers = 8
+gateways = [0]
+warmup_seconds = 5
+duration_seconds = 45
+statement_timeout_seconds = 5
+
+[fault]
+kind = "failure"
+targets = [2]
+at_seconds = 10
+duration_seconds = 15

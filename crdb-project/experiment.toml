@@ -1,0 +1,25 @@
+name = "worker-sweep"
+nodes = 3
+rf = 3
+warehouses = 10
+workers = 25
+warmup_seconds = 120
+duration_seconds = 300
+repetitions = 3
+seed = 42
+wait = false
+isolation = "serializable"
+sample_seconds = 15
+statement_timeout_seconds = 0 # set a consistent limit for fault runs and their healthy controls
+
+# Optional. Use [] for the normal load-balanced SQL service.
+# gateways = [0, 3]
+
+[fault]
+kind = "none" # none, latency, loss, failure, partition
+at_seconds = 60
+duration_seconds = 60
+latency_ms = 25
+loss_percent = 1
+targets = [] # failure: unavailable pod ordinals. latency/loss: affected pods, or [] for all links
+groups = [] # partition: cover every pod ordinal once, e.g. [[0, 1, 2], [3, 4]]

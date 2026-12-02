@@ -1,0 +1,14 @@
+# Keep load fixed while the data size and warehouse distribution change.
+name = "study-dataset-size"
+nodes = 3
+rf = 3
+warehouses = 2
+workers = 8
+gateways = [0]
+warmup_seconds = 10
+duration_seconds = 60
+repetitions = 1
+
+[sweep]
+field = "warehouses"
+values = [2, 10]

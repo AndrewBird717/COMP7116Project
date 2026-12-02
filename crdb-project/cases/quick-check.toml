@@ -1,0 +1,3 @@
+name = "quick-check"
+warmup_seconds = 0
+duration_seconds = 15
